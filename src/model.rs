@@ -31,6 +31,7 @@ impl TorrentStatus {
 pub struct StatsUpdate {
     pub id: usize,
     pub downloaded: u64,
+    pub uploaded: u64,
     pub total: u64,
     pub verified_pieces: usize,
     pub piece_count: usize,

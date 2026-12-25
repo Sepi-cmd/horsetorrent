@@ -54,6 +54,60 @@ impl Value {
     }
 }
 
+/// Encodes a value as strict bencode (dictionary keys sorted bytewise).
+pub fn encode(value: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_into(value, &mut out);
+    out
+}
+
+pub fn encode_into(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Int(v) => {
+            out.push(b'i');
+            out.extend_from_slice(v.to_string().as_bytes());
+            out.push(b'e');
+        }
+        Value::Bytes(bytes) => {
+            out.extend_from_slice(bytes.len().to_string().as_bytes());
+            out.push(b':');
+            out.extend_from_slice(bytes);
+        }
+        Value::List(items) => {
+            out.push(b'l');
+            for item in items {
+                encode_into(item, out);
+            }
+            out.push(b'e');
+        }
+        Value::Dict(entries) => {
+            out.push(b'd');
+            let mut order: Vec<usize> = (0..entries.len()).collect();
+            order.sort_by(|&a, &b| entries[a].0.cmp(&entries[b].0));
+            for index in order {
+                let (key, val) = &entries[index];
+                encode_into(&Value::Bytes(key.clone()), out);
+                encode_into(val, out);
+            }
+            out.push(b'e');
+        }
+    }
+}
+
+/// Small builder used by the DHT, tracker and extension protocols.
+pub fn dict(entries: &[(&[u8], Value)]) -> Value {
+    Value::Dict(
+        entries
+            .iter()
+            .map(|(key, value)| (key.to_vec(), value.clone()))
+            .collect(),
+    )
+}
+
+pub fn bytes(data: impl AsRef<[u8]>) -> Value {
+    Value::Bytes(data.as_ref().to_vec())
+}
+
 pub fn parse(input: &[u8]) -> Result<Value, String> {
     let mut parser = Parser::new(input);
     let value = parser.parse_value(0)?;

@@ -107,6 +107,21 @@ impl Rng {
     }
 }
 
+/// Fills `buf` with cryptographically useful random bytes from `/dev/urandom`
+/// and falls back to a time/process seeded generator if unavailable.
+pub fn random_bytes(buf: &mut [u8]) {
+    if let Ok(mut file) = File::open("/dev/urandom") {
+        if file.read_exact(buf).is_ok() {
+            return;
+        }
+    }
+    let mut rng = Rng::from_entropy();
+    for chunk in buf.chunks_mut(8) {
+        let bytes = rng.next_u64().to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    }
+}
+
 /// Azureus-style peer_id: `-HT0100-` + 12 random alphanumerics (20 bytes total).
 pub fn make_peer_id() -> [u8; 20] {
     const PREFIX: &[u8; 8] = b"-HT0100-";

@@ -3,19 +3,26 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use horsetorrent::app::App;
 use horsetorrent::killswitch::Killswitch;
 use horsetorrent::model::{AppEvent, TorrentStatus};
+use horsetorrent::mse::{self, PeerStream};
+use horsetorrent::settings::{AppPaths, EncryptionMode, Settings};
 use horsetorrent::sha1::sha1;
+use horsetorrent::shared::NetRuntime;
+use horsetorrent::theme;
 use horsetorrent::torrent::TorrentMeta;
 use horsetorrent::worker;
+use ratatui::style::Color;
 
 const PIECE_LEN: usize = 32 * 1024;
 
@@ -63,7 +70,7 @@ fn build_torrent(content: &[u8], announce: &str) -> Vec<u8> {
     torrent
 }
 
-fn send_msg(stream: &mut TcpStream, id: u8, payload: &[u8]) {
+fn send_msg<W: Write>(stream: &mut W, id: u8, payload: &[u8]) {
     let len = (payload.len() + 1) as u32;
     stream.write_all(&len.to_be_bytes()).unwrap();
     stream.write_all(&[id]).unwrap();
@@ -93,12 +100,16 @@ fn serve_peer(mut socket: TcpStream, info_hash: [u8; 20], content: &[u8]) -> usi
     reply[48..68].copy_from_slice(b"-TEST01-123456789012");
     socket.write_all(&reply).unwrap();
 
+    serve_peer_wire(&mut socket, content)
+}
+
+fn serve_peer_wire<S: Read + Write>(socket: &mut S, content: &[u8]) -> usize {
     let piece_count = content.len().div_ceil(PIECE_LEN);
     let mut bitfield = vec![0u8; piece_count.div_ceil(8)];
     for i in 0..piece_count {
         bitfield[i / 8] |= 0x80 >> (i % 8);
     }
-    send_msg(&mut socket, 5, &bitfield);
+    send_msg(socket, 5, &bitfield);
 
     let mut unchoked = false;
     let mut uploaded = 0usize;
@@ -120,7 +131,7 @@ fn serve_peer(mut socket: TcpStream, info_hash: [u8; 20], content: &[u8]) -> usi
         match id {
             2 if !unchoked => {
                 unchoked = true;
-                send_msg(&mut socket, 1, &[]); // unchoke
+                send_msg(socket, 1, &[]); // unchoke
             }
             6 => {
                 assert!(payload.len() == 13, "request payload must be 12 bytes");
@@ -133,13 +144,53 @@ fn serve_peer(mut socket: TcpStream, info_hash: [u8; 20], content: &[u8]) -> usi
                 out.extend_from_slice(&(index as u32).to_be_bytes());
                 out.extend_from_slice(&(begin as u32).to_be_bytes());
                 out.extend_from_slice(block);
-                send_msg(&mut socket, 7, &out);
+                send_msg(socket, 7, &out);
                 uploaded += len;
             }
             _ => {}
         }
     }
     uploaded
+}
+
+/// Peer side of an MSE/PE session: performs the responder handshake and then
+/// serves the payload over the RC4-encrypted stream.
+fn serve_mse_peer(tcp: TcpStream, info_hash: [u8; 20], content: &[u8]) -> usize {
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+    let kill = Arc::new(Killswitch::new());
+    let stop = AtomicBool::new(false);
+    let accepted = mse::accept_mse(
+        PeerStream::plain(tcp),
+        &[info_hash],
+        EncryptionMode::Prefer,
+        &kill,
+        &stop,
+    )
+    .expect("MSE handshake");
+    assert!(accepted.encrypted, "MSE-соединение должно использовать RC4");
+    assert_eq!(accepted.info_hash, info_hash);
+
+    let mut stream = accepted.stream;
+    let mut remote = [0u8; 68];
+    let known = accepted.initial_handshake.len().min(68);
+    remote[..known].copy_from_slice(&accepted.initial_handshake[..known]);
+    if known < 68 {
+        mse::read_exact_stream(
+            &mut stream,
+            &mut remote[known..],
+            &kill,
+            &stop,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    }
+    mse::validate_bt_handshake(&remote, &info_hash).unwrap();
+    let reply = mse::build_bt_handshake(&info_hash, b"-TEST01-123456789012", true, true);
+    mse::write_bt_handshake(&mut stream, &reply, &kill, &stop, Duration::from_secs(5)).unwrap();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    serve_peer_wire(&mut stream, content)
 }
 
 fn spawn_tracker(
@@ -296,8 +347,6 @@ fn downloads_verifies_resumes_via_real_worker_tracker_and_peer() {
 // verify the socket is shut down, verify no tracker reconnects happen while
 // active, then clear it and verify the download resumes and completes.
 // ---------------------------------------------------------------------------
-
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn spawn_repeating_tracker(
     listener: TcpListener,
@@ -598,4 +647,359 @@ fn app_add_torrent_updates_row_from_worker_events() {
     assert_eq!(uploaded, content.len());
     assert_eq!(fs::read(download_dir.join("payload.bin")).unwrap(), content);
     fs::remove_dir_all(&root).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// MSE/PE: real worker with encryption=require downloads from an MSE-only peer
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mse_encrypted_worker_downloads_from_mse_peer() {
+    let content: Vec<u8> = (0..70_000usize)
+        .map(|i| ((i * 13 + 5) % 251) as u8)
+        .collect();
+    let root = temp_dir("mse");
+
+    let tracker_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tracker_url = format!("http://{}/announce", tracker_listener.local_addr().unwrap());
+    let peer_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer_addr = peer_listener.local_addr().unwrap();
+
+    let torrent_bytes = build_torrent(&content, &tracker_url);
+    let meta = TorrentMeta::from_bytes(&torrent_bytes).unwrap();
+    let info_hash = meta.info_hash;
+    assert_eq!(meta.piece_count(), 3);
+
+    let tracker = spawn_tracker(tracker_listener, peer_addr);
+    let content_for_peer = content.clone();
+    let peer = thread::spawn(move || {
+        let (tcp, _) = peer_listener.accept().unwrap();
+        serve_mse_peer(tcp, info_hash, &content_for_peer)
+    });
+
+    let kill = Arc::new(Killswitch::new());
+    let stop = Arc::new(AtomicBool::new(false));
+    let settings = Settings {
+        encryption: EncryptionMode::Require,
+        enable_dht: false,
+        enable_pex: false,
+        enable_udp_trackers: false,
+        listen_port: 0,
+        ..Settings::default()
+    };
+    let net = NetRuntime::new(&settings, Arc::clone(&kill), Arc::clone(&stop));
+
+    let (tx, rx) = mpsc::channel();
+    let worker_root = root.clone();
+    let handle = worker::spawn_torrent_worker(
+        21,
+        meta,
+        worker_root,
+        Arc::clone(&net),
+        Arc::clone(&stop),
+        tx,
+    )
+    .unwrap();
+
+    let mut logs = Vec::new();
+    let mut completed = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(AppEvent::Log(line)) => logs.push(line),
+            Ok(AppEvent::Stats(stats))
+                if stats.status == TorrentStatus::Completed
+                    && stats.downloaded == content.len() as u64 =>
+            {
+                completed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    // Stop the seeding worker through the same emergency path used by the TUI.
+    kill.activate();
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+    let uploaded = peer.join().unwrap();
+    tracker.join().unwrap();
+
+    assert!(
+        completed,
+        "MSE-загрузка не завершилась; логи:\n{}",
+        logs.join("\n")
+    );
+    assert_eq!(fs::read(root.join("payload.bin")).unwrap(), content);
+    assert_eq!(uploaded, content.len());
+    assert!(logs.iter().any(|line| line.contains("handshake с")));
+    assert!(logs.iter().any(|line| line.contains("загрузка завершена")));
+    fs::remove_dir_all(&root).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Seeding + persistent restore: App seeds a completed payload through its
+// TCP listener, a second MSE/require client downloads it, and a fresh
+// persistent App restores the saved .torrent list from disk.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn seeds_to_second_client_and_restores_list_on_restart() {
+    let content: Vec<u8> = (0..70_000usize)
+        .map(|i| ((i * 29 + 11) % 251) as u8)
+        .collect();
+    let base = temp_dir("seed");
+    let seed_root = base.join("seed-out");
+    fs::create_dir_all(&seed_root).unwrap();
+    fs::write(seed_root.join("payload.bin"), &content).unwrap();
+    let paths = AppPaths::at(&base.join("profile"));
+
+    let tracker_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tracker_url = format!("http://{}/announce", tracker_listener.local_addr().unwrap());
+    let tracker_stop = Arc::new(AtomicBool::new(false));
+    let announces = Arc::new(AtomicUsize::new(0));
+
+    let seed_settings = Settings {
+        enable_dht: false,
+        listen_port: 0,
+        download_dir: seed_root.clone(),
+        encryption: EncryptionMode::Prefer,
+        enable_pex: true,
+        ..Settings::default()
+    };
+
+    {
+        let mut seed = App::persistent(paths.clone(), seed_settings.clone());
+        let seed_port = seed
+            .listener
+            .as_ref()
+            .expect("слушатель сида должен быть запущен")
+            .port();
+        assert_ne!(seed_port, 0);
+
+        let tracker = spawn_repeating_tracker(
+            tracker_listener,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), seed_port),
+            Arc::clone(&tracker_stop),
+            Arc::clone(&announces),
+        );
+
+        let torrent_bytes = build_torrent(&content, &tracker_url);
+        let meta = TorrentMeta::from_bytes(&torrent_bytes).unwrap();
+        let info_hash = meta.info_hash;
+        let torrent_file = base.join("seed.torrent");
+        fs::write(&torrent_file, &torrent_bytes).unwrap();
+
+        seed.add_torrent(&torrent_file).unwrap();
+        assert_eq!(seed.torrents.len(), 1);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seeding = false;
+        while Instant::now() < deadline && !seeding {
+            seed.drain_events();
+            seeding = seed
+                .torrents
+                .first()
+                .is_some_and(|row| row.status == TorrentStatus::Completed)
+                && seed.net.registry.get(&info_hash).is_some();
+            if !seeding {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        assert!(
+            seeding,
+            "сид не перешёл в Completed; логи:\n{}",
+            seed.logs.iter().cloned().collect::<Vec<_>>().join("\n")
+        );
+        assert!(seed
+            .logs
+            .iter()
+            .any(|line| line.contains("сидирование включено")));
+
+        // Second client: encryption=require, so it reaches our listener via MSE.
+        let leech_root = base.join("leech-out");
+        let kill = Arc::new(Killswitch::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let leech_settings = Settings {
+            encryption: EncryptionMode::Require,
+            enable_dht: false,
+            enable_pex: true,
+            listen_port: 0,
+            ..Settings::default()
+        };
+        let net = NetRuntime::new(&leech_settings, Arc::clone(&kill), Arc::clone(&stop));
+        let (tx, rx) = mpsc::channel();
+        let handle = worker::spawn_torrent_worker(
+            31,
+            meta,
+            leech_root.clone(),
+            Arc::clone(&net),
+            Arc::clone(&stop),
+            tx,
+        )
+        .unwrap();
+        let mut leech_logs = Vec::new();
+        let mut completed = false;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(AppEvent::Log(line)) => leech_logs.push(line),
+                Ok(AppEvent::Stats(stats))
+                    if stats.status == TorrentStatus::Completed
+                        && stats.downloaded == content.len() as u64 =>
+                {
+                    completed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        kill.activate();
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        assert!(
+            completed,
+            "второй клиент не скачал данные с сида; логи:\n{}",
+            leech_logs.join("\n")
+        );
+        assert_eq!(fs::read(leech_root.join("payload.bin")).unwrap(), content);
+        let uploaded = seed
+            .net
+            .registry
+            .get(&info_hash)
+            .map(|shared| shared.uploaded())
+            .unwrap_or(0);
+        assert_eq!(uploaded, content.len() as u64);
+        assert!(announces.load(Ordering::SeqCst) >= 2);
+
+        // App drop stops the seeding worker, listener and closes sockets.
+        drop(seed);
+        tracker_stop.store(true, Ordering::SeqCst);
+        tracker.join().unwrap();
+    }
+
+    // Restart: the .torrent copy in the XDG data dir is restored automatically.
+    let saved_meta =
+        TorrentMeta::from_bytes(&fs::read(base.join("seed.torrent")).unwrap()).unwrap();
+    let mut restored = App::persistent(paths.clone(), seed_settings.clone());
+    assert_eq!(restored.torrents.len(), 1);
+    assert_eq!(restored.torrents[0].info_hash, saved_meta.info_hash_hex());
+    assert_eq!(restored.torrents[0].name, "payload.bin");
+    assert!(restored
+        .logs
+        .iter()
+        .any(|line| line.contains("Восстановлено торрентов")));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && restored.torrents[0].status != TorrentStatus::Completed {
+        restored.drain_events();
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(restored.torrents[0].status, TorrentStatus::Completed);
+    assert!(restored
+        .logs
+        .iter()
+        .any(|line| line.contains("уже на диске")));
+    assert_eq!(restored.torrents[0].info_hash, saved_meta.info_hash_hex());
+    drop(restored);
+    // Removing the torrent from the list also removes the saved .torrent copy.
+    let mut cleanup = App::persistent(paths.clone(), seed_settings);
+    assert_eq!(cleanup.torrents.len(), 1);
+    let id = cleanup.torrents[0].id;
+    assert!(cleanup.remove_torrent(id));
+    assert!(cleanup.torrents.is_empty());
+    assert!(horsetorrent::state::list_saved_torrents(&paths).is_empty());
+    drop(cleanup);
+    fs::remove_dir_all(&base).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Custom TOML theme + persistent settings through the real App
+// ---------------------------------------------------------------------------
+
+#[test]
+fn persistent_app_loads_custom_theme_and_saves_settings() {
+    let base = temp_dir("theme");
+    let paths = AppPaths::at(&base);
+    fs::create_dir_all(&paths.themes_dir).unwrap();
+    fs::write(
+        paths.themes_dir.join("moss.toml"),
+        "bg = \"#102030\"\ntext = \"#f0f0f0\"\n[colors]\nok = \"#00ff00\"\naccent = \"#123456\"\n",
+    )
+    .unwrap();
+
+    let settings = Settings {
+        theme: "moss".into(),
+        enable_dht: false,
+        enable_pex: false,
+        enable_udp_trackers: false,
+        listen_port: 0,
+        download_dir: base.join("out"),
+        encryption: EncryptionMode::Require,
+        download_limit_kib: 256,
+        ..Settings::default()
+    };
+
+    let mut app = App::persistent(paths.clone(), settings.clone());
+    assert_eq!(app.theme().name, "moss");
+    assert_eq!(app.theme().bg, Color::Rgb(0x10, 0x20, 0x30));
+    assert_eq!(app.theme().text, Color::Rgb(0xf0, 0xf0, 0xf0));
+    assert_eq!(app.theme().ok, Color::Rgb(0, 255, 0));
+    assert_eq!(app.theme().accent, Color::Rgb(0x12, 0x34, 0x56));
+    // Two built-ins plus the custom theme.
+    assert_eq!(app.themes.len(), 3);
+    assert_eq!(
+        app.theme().selection_bg,
+        theme::Theme::caucasus_dark().selection_bg
+    );
+    assert!(!paths.config_file.exists());
+
+    // Live settings screen: edit the listening port and apply it to the listener.
+    let probe = TcpListener::bind("0.0.0.0:0").unwrap();
+    let new_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    assert!(new_port != 0);
+    app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+    app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)); // -> listen port
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    for ch in new_port.to_string().chars() {
+        app.on_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.settings.listen_port, new_port);
+    assert_eq!(app.listener.as_ref().unwrap().port(), new_port);
+    assert_eq!(app.net.listen_port(), new_port);
+    assert!(app
+        .logs
+        .iter()
+        .any(|line| line.contains("Слушающий порт изменён")));
+    let saved_after_port = Settings::load(&paths.config_file).unwrap();
+    assert_eq!(saved_after_port.listen_port, new_port);
+    assert_eq!(saved_after_port.theme, "moss");
+    app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(app.mode, horsetorrent::app::InputMode::Normal));
+
+    // Cycling the theme saves the whole settings file (config.toml).
+    app.cycle_theme(1);
+    assert_eq!(app.theme().name, theme::DARK_THEME);
+    assert_eq!(app.settings.theme, theme::DARK_THEME);
+    let saved = Settings::load(&paths.config_file).unwrap();
+    assert_eq!(saved.theme, theme::DARK_THEME);
+    assert_eq!(saved.listen_port, new_port);
+    assert_eq!(saved.encryption, EncryptionMode::Require);
+    assert_eq!(saved.download_limit_kib, 256);
+    assert_eq!(saved.download_dir, base.join("out"));
+    assert!(!saved.enable_pex);
+    assert!(!saved.enable_dht);
+    assert!(!saved.enable_udp_trackers);
+    drop(app);
+
+    // A fresh App loads the persisted settings and restores custom themes.
+    let reloaded = App::persistent(paths.clone(), Settings::load(&paths.config_file).unwrap());
+    assert_eq!(reloaded.theme().name, theme::DARK_THEME);
+    assert_eq!(reloaded.themes.len(), 3);
+    assert_eq!(reloaded.settings.listen_port, new_port);
+    // The old listener was released when the first App was dropped.
+    assert_eq!(reloaded.listener.as_ref().unwrap().port(), new_port);
+    drop(reloaded);
+    fs::remove_dir_all(&base).unwrap();
 }

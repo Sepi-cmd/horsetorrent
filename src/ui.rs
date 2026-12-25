@@ -1,5 +1,6 @@
-//! ratatui rendering: torrent table, details, log panel, status/killswitch bar
-//! and the two built-in modals (path input and file picker).
+//! ratatui rendering: torrent table, details, log panel, status/killswitch bar,
+//! path input, built-in file picker and settings screen. All colours come from
+//! the active `Theme` (two built-ins plus custom TOML themes).
 
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -7,25 +8,34 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 
-use crate::app::{App, FilePicker, InputMode, TorrentRow};
+use crate::app::{App, FilePicker, InputMode, SettingField, TorrentRow, SETTINGS_ROWS};
 use crate::model::TorrentStatus;
+use crate::theme::Theme;
 use crate::util::sanitize_text;
 
 const BAR_WIDTH: usize = 8;
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
+    let theme = app.theme();
 
     if area.width < 72 || area.height < 14 {
+        frame.buffer_mut().set_style(area, theme.root_style());
         let (message, style) = if app.kill.is_active() {
             (
                 " KILLSWITCH ACTIVE — сеть заблокирована. Увеличьте терминал (минимум 72×14), чтобы снять блокировку (U).",
-                Style::default().fg(Color::White).bg(Color::Red).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::White)
+                    .bg(theme.error)
+                    .add_modifier(Modifier::BOLD),
             )
         } else {
             (
                 " Терминал слишком мал для HorseTorrent: нужно минимум 72×14.",
-                Style::default().fg(Color::Yellow),
+                Style::default()
+                    .fg(theme.warning)
+                    .bg(theme.bg)
+                    .add_modifier(Modifier::BOLD),
             )
         };
         frame.render_widget(
@@ -37,6 +47,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
         return;
     }
 
+    frame.buffer_mut().set_style(area, theme.root_style());
+
     let chunks = Layout::vertical([
         Constraint::Length(1), // header / killswitch banner
         Constraint::Min(5),    // torrent table + selected details
@@ -45,74 +57,71 @@ pub fn draw(frame: &mut Frame, app: &App) {
     ])
     .split(area);
 
-    draw_header(frame, app, chunks[0]);
+    draw_header(frame, app, chunks[0], theme);
 
     let main = Layout::vertical([Constraint::Min(4), Constraint::Length(1)]).split(chunks[1]);
-    draw_table(frame, app, main[0]);
-    draw_details(frame, app, main[1]);
-    draw_logs(frame, app, chunks[2]);
-    draw_status(frame, app, chunks[3]);
+    draw_table(frame, app, main[0], theme);
+    draw_details(frame, app, main[1], theme);
+    draw_logs(frame, app, chunks[2], theme);
+    draw_status(frame, app, chunks[3], theme);
 
     match &app.mode {
         InputMode::Normal => {}
-        InputMode::PathInput { buffer } => draw_path_popup(frame, area, buffer),
-        InputMode::FilePicker(picker) => draw_picker_popup(frame, area, picker),
+        InputMode::PathInput { buffer } => draw_path_popup(frame, area, buffer, theme),
+        InputMode::FilePicker(picker) => draw_picker_popup(frame, area, picker, theme),
+        InputMode::Settings { selected, editing } => {
+            draw_settings_popup(frame, area, app, *selected, editing.as_deref(), theme)
+        }
     }
 }
 
-fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_header(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
     if app.kill.is_active() {
         let line = Line::from(vec![
             Span::styled(
                 " KILLSWITCH ACTIVE ",
                 Style::default()
                     .fg(Color::White)
-                    .bg(Color::Red)
+                    .bg(theme.error)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 "  сеть заблокирована · U — снять · q — выход",
                 Style::default()
-                    .fg(Color::White)
-                    .bg(Color::DarkGray)
+                    .fg(theme.text)
+                    .bg(theme.button_bg)
                     .add_modifier(Modifier::BOLD),
             ),
         ]);
         frame.render_widget(
-            Paragraph::new(line).style(Style::default().bg(Color::DarkGray)),
+            Paragraph::new(line).style(Style::default().bg(theme.button_bg)),
             area,
         );
     } else {
         let line = Line::from(vec![
-            Span::styled(
-                " HorseTorrent ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(" HorseTorrent ", theme.title_style()),
             Span::styled(
                 format!(
-                    "  BitTorrent TUI · торрентов: {} · K / Ctrl+X — killswitch",
-                    app.torrents.len()
+                    "  BitTorrent TUI · торрентов: {} · тема: {} · K / Ctrl+X — killswitch · s — настройки",
+                    app.torrents.len(),
+                    theme.name
                 ),
-                Style::default().fg(Color::Gray),
+                Style::default().fg(theme.muted).bg(theme.bg),
             ),
         ]);
-        frame.render_widget(Paragraph::new(line), area);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(theme.bg)),
+            area,
+        );
     }
 }
 
-fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_table(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray))
-        .title(Span::styled(
-            " Торренты ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ));
+        .border_style(Style::default().fg(theme.frame).bg(theme.list_bg))
+        .style(Style::default().bg(theme.list_bg))
+        .title(Span::styled(" Торренты ", theme.title_style()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -126,21 +135,29 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
             Line::from(Span::styled(
                 "Нет торрентов",
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(theme.warning)
+                    .bg(theme.list_bg)
                     .add_modifier(Modifier::BOLD),
             )),
             Line::from(""),
-            Line::from("a или o — ввести путь к .torrent-файлу"),
-            Line::from("f — выбрать .torrent встроенным файловым пикером"),
-            Line::from(
-                "Можно также передать путь аргументом: horsetorrent [--dir DIR] file.torrent",
-            ),
+            Line::from(Span::styled(
+                "a или o — ввести путь к .torrent-файлу",
+                Style::default().fg(theme.muted).bg(theme.list_bg),
+            )),
+            Line::from(Span::styled(
+                "f — выбрать .torrent встроенным файловым пикером",
+                Style::default().fg(theme.muted).bg(theme.list_bg),
+            )),
+            Line::from(Span::styled(
+                "s — настройки · t — сменить тему · список восстанавливается автоматически",
+                Style::default().fg(theme.muted).bg(theme.list_bg),
+            )),
         ];
         frame.render_widget(
             Paragraph::new(text)
                 .alignment(Alignment::Center)
                 .wrap(Wrap { trim: true })
-                .style(Style::default().fg(Color::Gray)),
+                .style(Style::default().bg(theme.list_bg)),
             inner,
         );
         return;
@@ -156,7 +173,8 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
     ])
     .style(
         Style::default()
-            .fg(Color::Yellow)
+            .fg(theme.warning)
+            .bg(theme.list_bg)
             .add_modifier(Modifier::BOLD),
     );
 
@@ -173,7 +191,7 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
         .enumerate()
         .skip(start)
         .take(visible)
-        .map(|(index, torrent)| torrent_row(torrent, index == app.selected))
+        .map(|(index, torrent)| torrent_row(torrent, index == app.selected, index % 2 == 1, theme))
         .collect();
 
     let table = Table::new(
@@ -193,20 +211,23 @@ fn draw_table(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(table, inner);
 }
 
-fn torrent_row(t: &TorrentRow, selected: bool) -> Row<'_> {
-    let mut base = Style::default().fg(Color::White);
-    if selected {
-        base = base
-            .bg(Color::DarkGray)
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD);
-    }
-    let status_color = status_color(t.status);
-    let background = if selected {
-        Color::DarkGray
+fn torrent_row(t: &TorrentRow, selected: bool, alt: bool, theme: &Theme) -> Row<'static> {
+    let row_bg = if selected {
+        theme.selection_bg
+    } else if alt {
+        theme.alt_row
     } else {
-        Color::Reset
+        theme.list_bg
     };
+    let base = if selected {
+        Style::default()
+            .fg(theme.selection_text)
+            .bg(theme.selection_bg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.list_text).bg(row_bg)
+    };
+    let status_color = status_color(t.status, theme);
 
     // Never show 100% before every byte is actually verified.
     let pct = if t.total > 0 && t.downloaded >= t.total {
@@ -220,7 +241,14 @@ fn torrent_row(t: &TorrentRow, selected: bool) -> Row<'_> {
         Cell::from(t.name.clone()).style(base),
         Cell::from(Line::from(vec![Span::styled(
             progress,
-            Style::default().fg(status_color).bg(background),
+            Style::default()
+                .fg(status_color)
+                .bg(row_bg)
+                .add_modifier(if selected {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
         )]))
         .style(base),
         Cell::from(format!(
@@ -236,48 +264,54 @@ fn torrent_row(t: &TorrentRow, selected: bool) -> Row<'_> {
     Row::new(cells)
 }
 
-fn draw_details(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_details(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
+    let base = Style::default().bg(theme.bg);
     let line = match app.torrents.get(app.selected) {
-        Some(t) => Line::from(vec![
-            Span::styled(" Выбран: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                sanitize_text(&t.name, 60),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(
-                    " · sha1 {}… · куски {}/{} · {} / {} байт · {} · {}",
-                    &t.info_hash[..12.min(t.info_hash.len())],
-                    t.verified_pieces,
-                    t.piece_count,
-                    t.downloaded,
-                    t.total,
-                    t.status.label(),
-                    sanitize_text(&t.path.display().to_string(), 80),
+        Some(t) => {
+            let status = if t.status == TorrentStatus::Completed {
+                "Готово · сидирование"
+            } else {
+                t.status.label()
+            };
+            Line::from(vec![
+                Span::styled(" Выбран: ", Style::default().fg(theme.faint).bg(theme.bg)),
+                Span::styled(
+                    sanitize_text(&t.name, 60),
+                    Style::default()
+                        .fg(theme.text)
+                        .bg(theme.bg)
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Style::default().fg(Color::Gray),
-            ),
-        ]),
+                Span::styled(
+                    format!(
+                        " · sha1 {}… · куски {}/{} · {} / {} байт · отдано {} · {} · {}",
+                        &t.info_hash[..12.min(t.info_hash.len())],
+                        t.verified_pieces,
+                        t.piece_count,
+                        t.downloaded,
+                        t.total,
+                        fmt_bytes_compact(t.uploaded),
+                        status,
+                        sanitize_text(&t.path.display().to_string(), 80),
+                    ),
+                    Style::default().fg(theme.muted).bg(theme.bg),
+                ),
+            ])
+        }
         None => Line::from(Span::styled(
-            " Торренты не добавлены · a / o — путь · f — файловый пикер",
-            Style::default().fg(Color::DarkGray),
+            " Торренты не добавлены · a / o — путь · f — файловый пикер · s — настройки",
+            Style::default().fg(theme.faint).bg(theme.bg),
         )),
     };
-    frame.render_widget(Paragraph::new(line), area);
+    frame.render_widget(Paragraph::new(line).style(base), area);
 }
 
-fn draw_logs(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_logs(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray))
-        .title(Span::styled(
-            " Журнал ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ));
+        .border_style(Style::default().fg(theme.frame).bg(theme.list_bg))
+        .style(Style::default().bg(theme.list_bg))
+        .title(Span::styled(" Журнал ", theme.title_style()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -289,7 +323,7 @@ fn draw_logs(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(
             Paragraph::new(Span::styled(
                 " Пока нет событий.",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme.faint).bg(theme.list_bg),
             )),
             inner,
         );
@@ -302,41 +336,52 @@ fn draw_logs(frame: &mut Frame, app: &App, area: Rect) {
         .rev()
         .take(height)
         .rev()
-        .map(|entry| {
-            let style = if entry.contains("KILLSWITCH") {
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-            } else if entry.contains("ошибка")
-                || entry.contains("не удалось")
-                || entry.contains("не прошёл")
-                || entry.contains("не удался")
-            {
-                Style::default().fg(Color::Yellow)
-            } else if entry.contains("завершена") || entry.contains("уже на диске")
-            {
-                Style::default().fg(Color::Green)
-            } else {
-                Style::default().fg(Color::Gray)
-            };
-            Line::from(Span::styled(format!(" {entry}"), style))
-        })
+        .map(|entry| Line::from(Span::styled(format!(" {entry}"), log_style(entry, theme))))
         .collect();
 
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
-fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
+fn log_style(entry: &str, theme: &Theme) -> Style {
+    let lower = entry.to_lowercase();
+    if entry.contains("KILLSWITCH") || lower.contains("killswitch активен") {
+        Style::default()
+            .fg(theme.error)
+            .bg(theme.list_bg)
+            .add_modifier(Modifier::BOLD)
+    } else if lower.contains("ошибка")
+        || lower.contains("не удалось")
+        || lower.contains("не прошёл")
+        || lower.contains("не удался")
+        || lower.contains("не запущен")
+        || lower.contains("не изменена")
+        || lower.contains("отклон")
+    {
+        Style::default().fg(theme.warning).bg(theme.list_bg)
+    } else if lower.contains("завершена")
+        || lower.contains("уже на диске")
+        || lower.contains("сидирование")
+        || lower.contains("восстановлено")
+    {
+        Style::default().fg(theme.ok).bg(theme.list_bg)
+    } else {
+        Style::default().fg(theme.list_text).bg(theme.list_bg)
+    }
+}
+
+fn draw_status(frame: &mut Frame, app: &App, area: Rect, theme: &Theme) {
     let line = if app.kill.is_active() {
         Line::from(vec![
             Span::styled(
                 " KILLSWITCH: ON ",
                 Style::default()
                     .fg(Color::White)
-                    .bg(Color::Red)
+                    .bg(theme.error)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 "  U — снять · q — выход · сеть заблокирована",
-                Style::default().fg(Color::Red),
+                Style::default().fg(theme.error).bg(theme.bg),
             ),
         ])
     } else {
@@ -344,38 +389,35 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled(
                 " killswitch: off ",
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Green)
+                    .fg(theme.bg)
+                    .bg(theme.ok)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "  K стоп · a/o путь · f пикер · ↑↓ выбор · q выход",
-                Style::default().fg(Color::Gray),
+                "  K стоп · a/o путь · f пикер · s настройки · t тема · ↑↓ выбор · q выход",
+                Style::default().fg(theme.muted).bg(theme.bg),
             ),
         ])
     };
-    frame.render_widget(Paragraph::new(line), area);
+    frame.render_widget(
+        Paragraph::new(line).style(Style::default().bg(theme.bg)),
+        area,
+    );
 }
 
-fn draw_path_popup(frame: &mut Frame, area: Rect, buffer: &str) {
+fn draw_path_popup(frame: &mut Frame, area: Rect, buffer: &str, theme: &Theme) {
     let width = area.width.saturating_sub(4).min(76);
     let height = 7;
-    let popup = Rect {
-        x: area.x + (area.width - width) / 2,
-        y: area.y + (area.height - height) / 2,
-        width,
-        height,
-    };
+    let popup = centered_rect(area, width, height);
     frame.render_widget(Clear, popup);
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
+        .border_style(Style::default().fg(theme.frame).bg(theme.list_bg))
+        .style(Style::default().bg(theme.list_bg))
         .title(Span::styled(
             " Добавить .torrent по пути ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            theme.title_style(),
         ));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
@@ -398,45 +440,43 @@ fn draw_path_popup(frame: &mut Frame, area: Rect, buffer: &str) {
     let text = vec![
         Line::from(Span::styled(
             " Путь к файлу .torrent (относительный, абсолютный или ~/…):",
-            Style::default().fg(Color::Gray),
+            Style::default().fg(theme.muted).bg(theme.list_bg),
         )),
         Line::from(vec![
-            Span::styled(" › ", Style::default().fg(Color::Cyan)),
+            Span::styled(" › ", Style::default().fg(theme.accent).bg(theme.list_bg)),
             Span::styled(
                 visible,
                 Style::default()
-                    .fg(Color::White)
+                    .fg(theme.text)
+                    .bg(theme.list_bg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("▌", Style::default().fg(Color::Cyan)),
+            Span::styled("▌", Style::default().fg(theme.accent).bg(theme.list_bg)),
         ]),
         Line::from(Span::styled(
             " Enter — добавить · Esc — отмена · Ctrl+U — очистить",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme.faint).bg(theme.list_bg),
         )),
     ];
-    frame.render_widget(Paragraph::new(text), inner);
+    frame.render_widget(
+        Paragraph::new(text).style(Style::default().bg(theme.list_bg)),
+        inner,
+    );
 }
 
-fn draw_picker_popup(frame: &mut Frame, area: Rect, picker: &FilePicker) {
+fn draw_picker_popup(frame: &mut Frame, area: Rect, picker: &FilePicker, theme: &Theme) {
     let width = area.width.saturating_sub(8).clamp(56, 86).min(area.width);
     let height = area.height.saturating_sub(4).clamp(10, 22).min(area.height);
-    let popup = Rect {
-        x: area.x + (area.width - width) / 2,
-        y: area.y + (area.height - height) / 2,
-        width,
-        height,
-    };
+    let popup = centered_rect(area, width, height);
     frame.render_widget(Clear, popup);
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
+        .border_style(Style::default().fg(theme.frame).bg(theme.list_bg))
+        .style(Style::default().bg(theme.list_bg))
         .title(Span::styled(
             " Файловый пикер: только каталоги и *.torrent ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            theme.title_style(),
         ));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
@@ -456,7 +496,8 @@ fn draw_picker_popup(frame: &mut Frame, area: Rect, picker: &FilePicker) {
         Paragraph::new(Line::from(Span::styled(
             format!(" {cwd}"),
             Style::default()
-                .fg(Color::Cyan)
+                .fg(theme.link)
+                .bg(theme.list_bg)
                 .add_modifier(Modifier::BOLD),
         ))),
         rows[0],
@@ -468,7 +509,7 @@ fn draw_picker_popup(frame: &mut Frame, area: Rect, picker: &FilePicker) {
             frame.render_widget(
                 Paragraph::new(Span::styled(
                     " (пусто: здесь нет подкаталогов и .torrent-файлов)",
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme.faint).bg(theme.list_bg),
                 )),
                 rows[1],
             );
@@ -493,21 +534,14 @@ fn draw_picker_popup(frame: &mut Frame, area: Rect, picker: &FilePicker) {
                 let suffix = if entry.is_dir { "/" } else { "" };
                 let label = format!("{prefix}{}{suffix}", entry.name);
                 let style = if is_selected {
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
+                    theme.selection_style()
                 } else if entry.is_dir {
-                    Style::default().fg(Color::LightBlue)
+                    Style::default().fg(theme.link).bg(theme.list_bg)
                 } else {
-                    Style::default().fg(Color::White)
+                    Style::default().fg(theme.list_text).bg(theme.list_bg)
                 };
                 // Pad the highlight to the full popup width (approximate for wide glyphs).
-                let pad = width.saturating_sub(label.chars().count());
-                lines.push(Line::from(Span::styled(
-                    format!("{label}{}", " ".repeat(pad)),
-                    style,
-                )));
+                lines.push(Line::from(Span::styled(fit_chars(&label, width), style)));
             }
             frame.render_widget(Paragraph::new(Text::from(lines)), rows[1]);
         }
@@ -516,14 +550,170 @@ fn draw_picker_popup(frame: &mut Frame, area: Rect, picker: &FilePicker) {
     let footer = match &picker.error {
         Some(err) => Line::from(Span::styled(
             format!(" Ошибка: {}", sanitize_text(err, 200)),
-            Style::default().fg(Color::Red),
+            Style::default()
+                .fg(theme.error)
+                .bg(theme.list_bg)
+                .add_modifier(Modifier::BOLD),
         )),
         None => Line::from(Span::styled(
             " Enter — выбрать · Backspace — вверх · ↑↓/j/k · Esc — отмена",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme.faint).bg(theme.list_bg),
         )),
     };
-    frame.render_widget(Paragraph::new(footer), rows[2]);
+    frame.render_widget(
+        Paragraph::new(footer).style(Style::default().bg(theme.list_bg)),
+        rows[2],
+    );
+}
+
+fn draw_settings_popup(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    selected: usize,
+    editing: Option<&str>,
+    theme: &Theme,
+) {
+    let width = area.width.saturating_sub(4).clamp(64, 88).min(area.width);
+    let height = (SETTINGS_ROWS as u16 + 5).min(area.height);
+    let popup = centered_rect(area, width, height);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.frame).bg(theme.list_bg))
+        .style(Style::default().bg(theme.list_bg))
+        .title(Span::styled(
+            " Настройки HorseTorrent ",
+            theme.title_style(),
+        ));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let sections = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(SETTINGS_ROWS as u16),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+
+    let selected = selected.min(SETTINGS_ROWS - 1);
+    let header = if editing.is_some() {
+        " Редактирование значения: Enter — применить · Esc — отмена"
+    } else {
+        " Изменения применяются сразу и сохраняются в config.toml"
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            header,
+            Style::default()
+                .fg(if editing.is_some() {
+                    theme.accent
+                } else {
+                    theme.muted
+                })
+                .bg(theme.list_bg),
+        ))
+        .style(Style::default().bg(theme.list_bg)),
+        sections[0],
+    );
+
+    let row_width = sections[1].width as usize;
+    let mut lines = Vec::with_capacity(SETTINGS_ROWS);
+    for (index, field) in SettingField::ALL.iter().enumerate() {
+        let is_selected = index == selected;
+        let style = if is_selected {
+            theme.selection_style()
+        } else {
+            Style::default().fg(theme.list_text).bg(if index % 2 == 1 {
+                theme.alt_row
+            } else {
+                theme.list_bg
+            })
+        };
+        let prefix = format!(" {} ", field.label());
+        let prefix_width = prefix.chars().count();
+        let value_width = row_width.saturating_sub(prefix_width);
+        let value_text = if is_selected {
+            match editing {
+                Some(buffer) => format!("{}▌", tail_fit(buffer, value_width.saturating_sub(1))),
+                None => field.value(&app.settings),
+            }
+        } else {
+            field.value(&app.settings)
+        };
+        let shown = fit_chars(&value_text, value_width);
+        let text = format!("{prefix}{shown}");
+        lines.push(Line::from(Span::styled(fit_chars(&text, row_width), style)));
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)), sections[1]);
+
+    let hint = format!(" {} ", SettingField::ALL[selected].hint());
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            hint,
+            Style::default().fg(theme.link).bg(theme.list_bg),
+        ))
+        .style(Style::default().bg(theme.list_bg)),
+        sections[2],
+    );
+
+    let footer = if editing.is_some() {
+        " Enter — применить · Esc — отмена · Backspace · Ctrl+U очистить"
+    } else {
+        " ↑↓/j/k выбор · Enter/→ изменить/переключить · ← назад · Esc закрыть"
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            footer,
+            Style::default().fg(theme.faint).bg(theme.list_bg),
+        ))
+        .style(Style::default().bg(theme.list_bg)),
+        sections[3],
+    );
+}
+
+fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+fn fit_chars(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= width {
+        let mut out = text.to_string();
+        out.push_str(&" ".repeat(width - count));
+        out
+    } else {
+        text.chars().take(width).collect()
+    }
+}
+
+fn tail_fit(text: &str, width: usize) -> String {
+    let count = text.chars().count();
+    if count <= width {
+        return text.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    format!(
+        "…{}",
+        text.chars().skip(count - (width - 1)).collect::<String>()
+    )
 }
 
 pub fn progress_bar(percent: f64, width: usize) -> String {
@@ -589,13 +779,13 @@ pub fn fmt_speed(bps: f64) -> String {
     }
 }
 
-fn status_color(status: TorrentStatus) -> Color {
+fn status_color(status: TorrentStatus, theme: &Theme) -> Color {
     match status {
-        TorrentStatus::Downloading => Color::Cyan,
-        TorrentStatus::Completed => Color::Green,
-        TorrentStatus::Paused => Color::Yellow,
-        TorrentStatus::Error => Color::Red,
-        TorrentStatus::Announcing | TorrentStatus::Connecting => Color::Magenta,
+        TorrentStatus::Downloading => theme.accent,
+        TorrentStatus::Completed => theme.ok,
+        TorrentStatus::Paused => theme.warning,
+        TorrentStatus::Error => theme.error,
+        TorrentStatus::Announcing | TorrentStatus::Connecting => theme.link,
     }
 }
 
@@ -613,6 +803,7 @@ mod tests {
             info_hash: "0123456789abcdef0123456789abcdef01234567".into(),
             total: 1_048_576,
             downloaded: 524_288,
+            uploaded: 131_072,
             verified_pieces: 2,
             piece_count: 4,
             speed_bps: 128.0 * 1024.0,
@@ -666,6 +857,7 @@ mod tests {
         assert!(text.contains(" 50%"));
         assert!(text.contains("Загрузка"));
         assert!(text.contains("killswitch: off"));
+        assert!(text.contains("отдано 128K"));
 
         app.activate_killswitch();
         let text = buffer_text(&render(&app, 100, 30));
@@ -705,6 +897,46 @@ mod tests {
         let text = buffer_text(&render(&app, 100, 30));
         assert!(text.contains("Файловый пикер"));
         assert!(text.contains("sample.torrent"));
+    }
+
+    #[test]
+    fn renders_settings_popup_with_values_and_edit_cursor() {
+        let mut app = test_app();
+        app.mode = InputMode::Settings {
+            selected: 1,
+            editing: None,
+        };
+        let text = buffer_text(&render(&app, 100, 30));
+        assert!(text.contains("Настройки HorseTorrent"));
+        assert!(text.contains("Порт прослушивания"));
+        assert!(text.contains("6881"));
+        assert!(text.contains("Шифрование"));
+        assert!(text.contains("prefer"));
+        assert!(text.contains("Лимит загрузки"));
+        assert!(text.contains("config.toml"));
+
+        app.mode = InputMode::Settings {
+            selected: 8,
+            editing: Some("/tmp/downloads".into()),
+        };
+        let text = buffer_text(&render(&app, 100, 30));
+        assert!(text.contains("/tmp/downloads▌"));
+        assert!(text.contains("Enter — применить"));
+    }
+
+    #[test]
+    fn renders_with_active_theme_colors() {
+        let mut app = test_app();
+        let dark_bg = app.theme().bg;
+        let buffer = render(&app, 100, 30);
+        assert!(buffer.content.iter().any(|cell| cell.bg == dark_bg));
+
+        app.cycle_theme(1);
+        let light_bg = app.theme().bg;
+        assert_ne!(dark_bg, light_bg);
+        let buffer = render(&app, 100, 30);
+        assert!(buffer.content.iter().any(|cell| cell.bg == light_bg));
+        assert!(buffer_text(&buffer).contains("caucasus-light"));
     }
 
     #[test]
